@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,6 +20,7 @@ type Config struct {
 	Pipeline PipelineConfig `yaml:"pipeline" mapstructure:"pipeline"`
 	Resume   ResumeConfig   `yaml:"resume" mapstructure:"resume"`
 	Logger   LoggerConfig   `yaml:"logger" mapstructure:"logger"`
+	Metrics  MetricsConfig  `yaml:"metrics" mapstructure:"metrics"`
 }
 
 type SourceConfig struct {
@@ -49,6 +52,11 @@ type LoggerConfig struct {
 	Format string `yaml:"format" mapstructure:"format"`
 }
 
+type MetricsConfig struct {
+	Enabled       bool   `yaml:"enabled" mapstructure:"enabled"`
+	ListenAddress string `yaml:"listen_address" mapstructure:"listen_address"`
+}
+
 func Default() *Config {
 	home, _ := os.UserHomeDir()
 	defaultResume := "./elrun.resume"
@@ -70,15 +78,19 @@ func Default() *Config {
 			ChunkSize:   16 * 1024 * 1024,
 			Compression: "none",
 			Checksum:    true,
-			Workers:     1,
+			Workers:     runtime.NumCPU(),
 		},
 		Resume: ResumeConfig{
-			Enabled: true,
+			Enabled: false,
 			File:    defaultResume,
 		},
 		Logger: LoggerConfig{
 			Level:  "info",
 			Format: "console",
+		},
+		Metrics: MetricsConfig{
+			Enabled:       false,
+			ListenAddress: ":9090",
 		},
 	}
 }
@@ -91,24 +103,16 @@ func Load(configFile string, overrides map[string]interface{}) (*Config, error) 
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 
-	v.SetDefault("config_version", cfg.Version)
-
 	v.SetDefault("source.type", cfg.Source.Type)
-	v.SetDefault("source.args", cfg.Source.Args)
-
 	v.SetDefault("sink.type", cfg.Sink.Type)
-	v.SetDefault("sink.args", cfg.Sink.Args)
-
 	v.SetDefault("pipeline.chunk_size", cfg.Pipeline.ChunkSize)
-	v.SetDefault("pipeline.compression", cfg.Pipeline.Compression)
-	v.SetDefault("pipeline.checksum", cfg.Pipeline.Checksum)
 	v.SetDefault("pipeline.workers", cfg.Pipeline.Workers)
-
 	v.SetDefault("resume.enabled", cfg.Resume.Enabled)
 	v.SetDefault("resume.file", cfg.Resume.File)
-
 	v.SetDefault("logger.level", cfg.Logger.Level)
 	v.SetDefault("logger.format", cfg.Logger.Format)
+	v.SetDefault("metrics.enabled", cfg.Metrics.Enabled)
+	v.SetDefault("metrics.listen_address", cfg.Metrics.ListenAddress)
 
 	if configFile != "" {
 		v.SetConfigFile(configFile)
@@ -124,13 +128,14 @@ func Load(configFile string, overrides map[string]interface{}) (*Config, error) 
 	}
 
 	if err := v.ReadInConfig(); err != nil {
-		if configFile != "" {
-			return nil, fmt.Errorf("failed to read config file %s: %w", configFile, err)
+		var configFileNotFoundError viper.ConfigFileNotFoundError
+		if !errors.As(err, &configFileNotFoundError) || configFile != "" {
+			return nil, fmt.Errorf("failed to read config file: %w", err)
 		}
 	}
 
-	for key, value := range overrides {
-		v.Set(key, value)
+	for k, val := range overrides {
+		v.Set(k, val)
 	}
 
 	if err := v.UnmarshalExact(cfg); err != nil {
@@ -139,19 +144,15 @@ func Load(configFile string, overrides map[string]interface{}) (*Config, error) 
 
 	cfg.normalize()
 	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid configuration: %w", err)
+		return nil, fmt.Errorf("invalid configuration:\n%w", err)
 	}
 
 	return cfg, nil
 }
 
 func (c *Config) normalize() {
-	maxWorkers := runtime.NumCPU() * 2
 	if c.Pipeline.Workers <= 0 {
-		c.Pipeline.Workers = 1
-	}
-	if c.Pipeline.Workers > maxWorkers {
-		c.Pipeline.Workers = maxWorkers
+		c.Pipeline.Workers = runtime.NumCPU()
 	}
 	if c.Pipeline.ChunkSize <= 0 {
 		c.Pipeline.ChunkSize = 16 * 1024 * 1024
@@ -165,71 +166,71 @@ func (c *Config) normalize() {
 }
 
 func (c *Config) Validate() error {
+	var errs []error
+
 	if strings.TrimSpace(c.Source.Type) == "" {
-		return fmt.Errorf("source.type is required")
+		errs = append(errs, errors.New("  - source.type is required"))
 	}
 	if strings.TrimSpace(c.Sink.Type) == "" {
-		return fmt.Errorf("sink.type is required")
+		errs = append(errs, errors.New("  - sink.type is required"))
 	}
 	if c.Pipeline.ChunkSize < 1024 {
-		return fmt.Errorf("pipeline.chunk_size must be >= 1024 bytes")
+		errs = append(errs, fmt.Errorf("  - pipeline.chunk_size must be >= 1024 bytes, got %d", c.Pipeline.ChunkSize))
 	}
 	if c.Pipeline.Workers <= 0 {
-		return fmt.Errorf("pipeline.workers must be positive")
-	}
-	switch strings.ToLower(c.Pipeline.Compression) {
-	case "none", "gzip", "zstd", "snappy":
-	default:
-		return fmt.Errorf("pipeline.compression must be one of: none,gzip,zstd,snappy")
-	}
-	if c.Resume.Enabled && strings.TrimSpace(c.Resume.File) == "" {
-		return fmt.Errorf("resume.file is required when resume.enabled is true")
-	}
-	switch strings.ToLower(c.Logger.Level) {
-	case "debug", "info", "warn", "error":
-	default:
-		return fmt.Errorf("logger.level must be one of: debug,info,warn,error")
+		errs = append(errs, fmt.Errorf("  - pipeline.workers must be positive, got %d", c.Pipeline.Workers))
 	}
 
-	return nil
+	validCompressions := map[string]bool{"none": true, "gzip": true, "zstd": true, "snappy": true}
+	if !validCompressions[strings.ToLower(c.Pipeline.Compression)] {
+		errs = append(errs, fmt.Errorf("  - pipeline.compression must be one of: none, gzip, zstd, snappy, got '%s'", c.Pipeline.Compression))
+	}
+
+	if c.Resume.Enabled && strings.TrimSpace(c.Resume.File) == "" {
+		errs = append(errs, errors.New("  - resume.file required when resume.enabled = true"))
+	}
+
+	validLogLevels := map[string]bool{"debug": true, "info": true, "warn": true, "error": true}
+	if !validLogLevels[strings.ToLower(c.Logger.Level)] {
+		errs = append(errs, fmt.Errorf("  - logger.level must be one of: debug, info, warn, error, got '%s'", c.Logger.Level))
+	}
+
+	if c.Metrics.Enabled {
+		if _, _, err := net.SplitHostPort(c.Metrics.ListenAddress); err != nil {
+			errs = append(errs, fmt.Errorf("  - metrics.listen_address invalid: %w", err))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 func (c *Config) ToYAML() (string, error) {
-	type redactable struct {
-		Version  string         `yaml:"config_version"`
-		Source   SourceConfig   `yaml:"source"`
-		Sink     SinkConfig     `yaml:"sink"`
-		Pipeline PipelineConfig `yaml:"pipeline"`
-		Resume   ResumeConfig   `yaml:"resume"`
-		Logger   LoggerConfig   `yaml:"logger"`
-	}
-	r := redactable{
-		Version:  c.Version,
-		Source:   c.Source,
-		Sink:     c.Sink,
-		Pipeline: c.Pipeline,
-		Resume:   c.Resume,
-		Logger:   c.Logger,
-	}
+	redacted := *c
+	redacted.Source.Args = redactMap(c.Source.Args)
+	redacted.Sink.Args = redactMap(c.Sink.Args)
 
-	redactMap := func(m map[string]interface{}) {
-		if m == nil {
-			return
-		}
-		for k := range m {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "pass") || strings.Contains(lk, "secret") || strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "credential") {
-				m[k] = "<redacted>"
-			}
-		}
-	}
-
-	redactMap(r.Source.Args)
-	redactMap(r.Sink.Args)
-
-	out, err := yaml.Marshal(r)
+	out, err := yaml.Marshal(redacted)
 	if err != nil {
 		return "", err
 	}
 	return string(out), nil
+}
+
+func redactMap(m map[string]interface{}) map[string]interface{} {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	for k := range cp {
+		lk := strings.ToLower(k)
+		if strings.Contains(lk, "pass") || strings.Contains(lk, "secret") ||
+			strings.Contains(lk, "key") || strings.Contains(lk, "token") ||
+			strings.Contains(lk, "credential") {
+			cp[k] = "<redacted>"
+		}
+	}
+	return cp
 }
