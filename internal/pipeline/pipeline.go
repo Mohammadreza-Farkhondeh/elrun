@@ -3,14 +3,32 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
-
-	"go.uber.org/zap"
 
 	"github.com/Mohammadreza-Farkhondeh/elrun/internal/config"
 	"github.com/Mohammadreza-Farkhondeh/elrun/internal/connectors"
 	"github.com/Mohammadreza-Farkhondeh/elrun/internal/resume"
+	"github.com/prometheus/client_go/prometheus"
+	"github.com/prometheus/client_go/prometheus/promauto"
+	"github.comcom/schollz/progressbar/v3"
+	"go.uber.org/zap"
+)
+
+var (
+	transferredBytes = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "elrun_transferred_bytes_total",
+		Help: "The total number of bytes transferred.",
+	})
+	chunksTransferred = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "elrun_chunks_transferred_total",
+		Help: "The total number of chunks transferred.",
+	})
+	chunksSkipped = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "elrun_chunks_skipped_total",
+		Help: "The total number of chunks skipped due to resume.",
+	})
 )
 
 type Pipeline struct {
@@ -56,13 +74,46 @@ func (p *Pipeline) Run(ctx context.Context) error {
 	p.log.Info("Starting pipeline execution")
 	p.updateStartTime()
 
-	if size := p.source.Size(); size > 0 {
-		p.updateTotalBytes(size)
+	totalBytes := p.source.Size()
+	if totalBytes > 0 {
+		p.updateTotalBytes(totalBytes)
 		if p.resume != nil {
-			p.resume.SetTotalSize(size)
+			p.resume.SetTotalSize(totalBytes)
 		}
-		p.log.Info("Source size detected", zap.Int64("bytes", size))
+		p.log.Info("Source size detected", zap.Int64("bytes", totalBytes))
 	}
+
+	bar := progressbar.NewOptions64(
+		totalBytes,
+		progressbar.OptionSetDescription("Transferring"),
+		progressbar.OptionSetWriter(os.Stderr),
+		progressbar.OptionShowBytes(true),
+		progressbar.OptionSetWidth(15),
+		progressbar.OptionThrottle(65*time.Millisecond),
+		progressbar.OptionShowCount(),
+		progressbar.OptionOnCompletion(func() {
+			fmt.Fprint(os.Stderr, "\n")
+		}),
+		progressbar.OptionSpinnerType(14),
+		progressbar.OptionFullWidth(),
+	)
+
+	barCtx, cancelBar := context.WithCancel(ctx)
+	defer cancelBar()
+	go func() {
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				stats := p.GetStats()
+				bar.Set64(stats.TransferredBytes)
+			case <-barCtx.Done():
+				bar.Finish()
+				return
+			}
+		}
+	}()
 
 	chunkCh, errCh := p.source.Read(ctx, p.config.ChunkSize)
 
@@ -85,13 +136,21 @@ func (p *Pipeline) Run(ctx context.Context) error {
 
 	for !sourceErrReceived || !workersCompleted {
 		select {
-		case err := <-errCh:
+		case err, ok := <-errCh:
+			if !ok {
+				sourceErrReceived = true
+				continue
+			}
 			sourceErrReceived = true
 			if err != nil {
 				p.log.Error("Source error", zap.Error(err))
 				sourceErr = err
 			}
-		case err := <-workerErrCh:
+		case err, ok := <-workerErrCh:
+			if !ok {
+				workersCompleted = true
+				continue
+			}
 			workersCompleted = true
 			if err != nil {
 				p.log.Error("Worker error", zap.Error(err))
@@ -134,64 +193,65 @@ func (p *Pipeline) Run(ctx context.Context) error {
 func (p *Pipeline) worker(ctx context.Context, chunkCh <-chan connectors.Chunk, errCh chan<- error, wg *sync.WaitGroup, workerID int) {
 	defer wg.Done()
 
-	var chunksTransferred, chunksSkipped int64
+	initialDelay, err := time.ParseDuration(p.config.RetryDelay)
+	if err != nil {
+		initialDelay = 1 * time.Second
+	}
 
-	for {
-		select {
-		case chunk, ok := <-chunkCh:
-			if !ok {
-				p.log.Debug("Worker completed",
-					zap.Int("worker_id", workerID),
-					zap.Int64("chunks_transferred", chunksTransferred),
-					zap.Int64("chunks_skipped", chunksSkipped))
-				return
-			}
-
-			if p.resume != nil && p.resume.IsChunkComplete(chunk.Offset) {
-				chunksSkipped++
-				p.updateTransferredBytes(chunk.Size)
-				p.updateChunksSkipped(1)
-				p.log.Debug("Skipping completed chunk",
-					zap.String("chunk_id", chunk.ID),
-					zap.Int64("offset", chunk.Offset))
-				continue
-			}
-
-			if err := p.sink.Write(ctx, chunk); err != nil {
-				errCh <- fmt.Errorf("failed to write chunk %s: %w", chunk.ID, err)
-				return
-			}
-
-			if p.resume != nil {
-				if err := p.resume.MarkChunkComplete(chunk.Offset, chunk.Size, chunk.Checksum); err != nil {
-					p.log.Warn("Failed to update resume state", zap.Error(err))
-				}
-			}
-
-			chunksTransferred++
+	for chunk := range chunkCh {
+		if p.resume != nil && p.resume.IsChunkComplete(chunk.Offset) {
 			p.updateTransferredBytes(chunk.Size)
-			p.updateChunksTransferred(1)
+			p.updateChunksSkipped(1)
+			p.log.Debug("Skipping completed chunk",
+				zap.String("chunk_id", chunk.ID),
+				zap.Int64("offset", chunk.Offset))
+			continue
+		}
 
-			if chunksTransferred%50 == 0 {
-				stats := p.GetStats()
-				progress := float64(0)
-				if stats.TotalBytes > 0 {
-					progress = float64(stats.TransferredBytes) / float64(stats.TotalBytes) * 100
-				}
-
-				p.log.Info("Transfer progress",
-					zap.Int("worker_id", workerID),
-					zap.Float64("progress_percent", progress),
-					zap.Int64("transferred_bytes", stats.TransferredBytes),
-					zap.Int64("total_bytes", stats.TotalBytes),
-					zap.Float64("throughput_mbps", stats.ThroughputMBps),
-					zap.Int64("chunks_transferred", chunksTransferred))
+		var writeErr error
+		for attempt := 0; attempt <= p.config.MaxRetries; attempt++ {
+			if err := p.sink.Write(ctx, chunk); err == nil {
+				writeErr = nil
+				break
+			} else {
+				writeErr = err
 			}
 
-		case <-ctx.Done():
-			errCh <- ctx.Err()
+			if attempt == p.config.MaxRetries {
+				break
+			}
+
+			delay := initialDelay * time.Duration(1<<attempt)
+			p.log.Warn("Failed to write chunk, retrying...",
+				zap.Int("worker_id", workerID),
+				zap.String("chunk_id", chunk.ID),
+				zap.Error(writeErr),
+				zap.Int("attempt", attempt+1),
+				zap.Duration("delay", delay),
+			)
+
+			select {
+			case <-time.After(delay):
+				continue
+			case <-ctx.Done():
+				errCh <- ctx.Err()
+				return
+			}
+		}
+
+		if writeErr != nil {
+			errCh <- fmt.Errorf("failed to write chunk %s after %d retries: %w", chunk.ID, p.config.MaxRetries, writeErr)
 			return
 		}
+
+		if p.resume != nil {
+			if err := p.resume.MarkChunkComplete(chunk.Offset, chunk.Size, chunk.Checksum); err != nil {
+				p.log.Warn("Failed to update resume state", zap.Error(err))
+			}
+		}
+
+		p.updateTransferredBytes(chunk.Size)
+		p.updateChunksTransferred(1)
 	}
 }
 
@@ -211,18 +271,21 @@ func (p *Pipeline) updateTransferredBytes(bytes int64) {
 	p.statsMux.Lock()
 	p.stats.TransferredBytes += bytes
 	p.statsMux.Unlock()
+	transferredBytes.Add(float64(bytes))
 }
 
 func (p *Pipeline) updateChunksTransferred(count int64) {
 	p.statsMux.Lock()
 	p.stats.ChunksTransferred += count
 	p.statsMux.Unlock()
+	chunksTransferred.Add(float64(count))
 }
 
 func (p *Pipeline) updateChunksSkipped(count int64) {
 	p.statsMux.Lock()
 	p.stats.ChunksSkipped += count
 	p.statsMux.Unlock()
+	chunksSkipped.Add(float64(count))
 }
 
 func (p *Pipeline) GetStats() Stats {
