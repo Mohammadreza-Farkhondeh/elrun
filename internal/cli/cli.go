@@ -3,186 +3,247 @@ package cli
 import (
 	"context"
 	"fmt"
-	"os"
-
-	"github.com/spf13/cobra"
 	"go.uber.org/zap"
+	"strings"
 
 	"github.com/Mohammadreza-Farkhondeh/elrun/internal/config"
 	"github.com/Mohammadreza-Farkhondeh/elrun/internal/connectors"
 	"github.com/Mohammadreza-Farkhondeh/elrun/internal/pipeline"
+
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
-type Command string
+const Version = "0.3.0-dev"
 
-const (
-	CommandRun            Command = "run"
-	CommandDumpConfig     Command = "dump-config"
-	CommandGenerateConfig Command = "generate-config"
-	CommandVersion        Command = "version"
-)
-
-const Version = "0.2.0-dev"
-
-func ParseAndLoad(args []string) (*config.Config, Command, error) {
+func NewRootCmd() *cobra.Command {
 	var (
 		configFile string
-		sourceURI  string
-		sourceType string
-		sinkURI    string
-		sinkType   string
-		chunkSize  int64
-		resume     string
-		dumpConfig bool
-		generate   bool
-		version    bool
 		verbose    bool
-		workers    int
+		cfg        *config.Config
 	)
 
 	rootCmd := &cobra.Command{
-		Use:   "elrun",
-		Short: "A portable data extract & load CLI tool",
-		Long: `ELRun is a lightweight, single-binary tool for high-performance
-data extraction and loading between heterogeneous systems.`,
-		SilenceUsage: true,
+		Use:           "elrun",
+		Short:         "A portable data extract & load CLI tool",
+		Long:          `ELRun is a lightweight, single-binary tool for high-performance data extraction and loading between heterogeneous systems.`,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Name() == "version" || cmd.Name() == "init" {
+				return nil
+			}
+
+			overrides := make(map[string]interface{})
+			if cmd.Name() == "run" {
+				if cmd.Flags().Changed("source") {
+					val, _ := cmd.Flags().GetString("source")
+					overrides["source.uri"] = val
+				}
+				if cmd.Flags().Changed("source-type") {
+					val, _ := cmd.Flags().GetString("source-type")
+					overrides["source.type"] = val
+				}
+				if cmd.Flags().Changed("sink") {
+					val, _ := cmd.Flags().GetString("sink")
+					overrides["sink.uri"] = val
+				}
+				if cmd.Flags().Changed("sink-type") {
+					val, _ := cmd.Flags().GetString("sink-type")
+					overrides["sink.type"] = val
+				}
+				if cmd.Flags().Changed("chunk-size") {
+					val, _ := cmd.Flags().GetInt64("chunk-size")
+					overrides["pipeline.chunk_size"] = val
+				}
+				if cmd.Flags().Changed("workers") {
+					val, _ := cmd.Flags().GetInt("workers")
+					overrides["pipeline.workers"] = val
+				}
+				if cmd.Flags().Changed("resume") {
+					val, _ := cmd.Flags().GetString("resume")
+					overrides["resume.file"] = val
+					overrides["resume.enabled"] = true
+				}
+			}
+			if verbose {
+				overrides["logger.level"] = "debug"
+			}
+
+			var err error
+			cfg, err = config.Load(configFile, overrides)
+			return err
+		},
 	}
 
-	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "config file path")
-	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "verbose output")
+	rootCmd.PersistentFlags().StringVarP(&configFile, "config", "c", "", "config file path (e.g., ./elrun.yml)")
+	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "verbose output (sets log level to debug)")
 
-	rootCmd.Flags().StringVar(&sourceURI, "source", "", "source URI")
-	rootCmd.Flags().StringVar(&sourceType, "source-type", "file", "source type (file, postgres, etc.)")
+	rootCmd.AddCommand(createRunCmd(&cfg))
+	rootCmd.AddCommand(createValidateCmd(&cfg))
+	rootCmd.AddCommand(createExplainCmd())
+	rootCmd.AddCommand(createInitCmd())
+	rootCmd.AddCommand(createDumpConfigCmd(&cfg))
+	rootCmd.AddCommand(createGenerateConfigCmd())
+	rootCmd.AddCommand(createVersionCmd())
 
-	rootCmd.Flags().StringVar(&sinkURI, "sink", "", "sink URI")
-	rootCmd.Flags().StringVar(&sinkType, "sink-type", "file", "sink type (file, s3, etc.)")
-
-	rootCmd.Flags().Int64Var(&chunkSize, "chunk-size", 16*1024*1024, "chunk size in bytes")
-	rootCmd.Flags().IntVar(&workers, "workers", 0, "number of worker goroutines (0 = auto)")
-	rootCmd.Flags().StringVar(&resume, "resume", "", "resume file path")
-
-	rootCmd.Flags().BoolVar(&dumpConfig, "dump-config", false, "dump effective configuration")
-	rootCmd.Flags().BoolVar(&generate, "generate-config", false, "generate configuration template")
-	rootCmd.Flags().BoolVar(&version, "version", false, "show version")
-
-	rootCmd.SetArgs(args)
-	if err := rootCmd.ParseFlags(args); err != nil {
-		return nil, "", err
-	}
-
-	overrides := make(map[string]interface{})
-	if sourceURI != "" {
-		overrides["source.uri"] = sourceURI
-	}
-	if sourceType != "" {
-		overrides["source.type"] = sourceType
-	}
-	if sinkURI != "" {
-		overrides["sink.uri"] = sinkURI
-	}
-	if sinkType != "" {
-		overrides["sink.type"] = sinkType
-	}
-	if chunkSize != 16*1024*1024 {
-		overrides["pipeline.chunk_size"] = chunkSize
-	}
-	if workers > 0 {
-		overrides["pipeline.workers"] = workers
-	}
-	if resume != "" {
-		overrides["resume.file"] = resume
-	}
-	if verbose {
-		overrides["logger.level"] = "debug"
-	}
-
-	cmd := CommandRun
-	if version {
-		cmd = CommandVersion
-	} else if dumpConfig {
-		cmd = CommandDumpConfig
-	} else if generate {
-		cmd = CommandGenerateConfig
-	}
-
-	cfg, err := config.Load(configFile, overrides)
-	if err != nil {
-		return nil, "", err
-	}
-
-	return cfg, cmd, nil
+	return rootCmd
 }
 
-type Executor struct {
-	log *zap.Logger
+func createRunCmd(cfg **config.Config) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "run",
+		Short: "Run a data transfer pipeline",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+
+			log, err := zap.NewProduction()
+			if err != nil {
+				return fmt.Errorf("failed to init logger: %w", err)
+			}
+			defer log.Sync()
+
+			reg := connectors.GetRegistry()
+
+			srcFactory, err := reg.GetFactory((*cfg).Source.Type)
+			if err != nil {
+				return fmt.Errorf("invalid source type: %w", err)
+			}
+			source, err := srcFactory.CreateSource((*cfg).Source)
+			if err != nil {
+				return fmt.Errorf("failed to create source: %w", err)
+			}
+
+			sinkFactory, err := reg.GetFactory((*cfg).Sink.Type)
+			if err != nil {
+				return fmt.Errorf("invalid sink type: %w", err)
+			}
+			sink, err := sinkFactory.CreateSink((*cfg).Sink)
+			if err != nil {
+				return fmt.Errorf("failed to create sink: %w", err)
+			}
+
+			p := pipeline.New(source, sink, (*cfg).Pipeline, (*cfg).Resume, log)
+
+			if err := p.Run(ctx); err != nil {
+				return fmt.Errorf("pipeline failed: %w", err)
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().String("source", "", "source URI")
+	cmd.Flags().String("source-type", "", "source type (e.g., file, postgres)")
+	cmd.Flags().String("sink", "", "sink URI")
+	cmd.Flags().String("sink-type", "", "sink type (e.g., file, s3)")
+	cmd.Flags().Int64("chunk-size", 0, "chunk size in bytes")
+	cmd.Flags().Int("workers", 0, "number of worker goroutines")
+	cmd.Flags().String("resume", "", "resume file path (enables resume mode)")
+	return cmd
 }
 
-func NewExecutor(log *zap.Logger) *Executor {
-	return &Executor{log: log}
-}
+func createValidateCmd(cfg **config.Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "validate",
+		Short: "Validate configuration and test connections",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			reg := connectors.GetRegistry()
 
-func (e *Executor) Execute(ctx context.Context, cmd Command, cfg *config.Config) error {
-	switch cmd {
-	case CommandRun:
-		return e.runPipeline(ctx, cfg)
-	case CommandDumpConfig:
-		return e.dumpConfig(cfg)
-	case CommandGenerateConfig:
-		return e.generateConfig()
-	case CommandVersion:
-		return e.showVersion()
-	default:
-		return fmt.Errorf("unknown command: %s", cmd)
+			srcFactory, err := reg.GetFactory((*cfg).Source.Type)
+			if err != nil {
+				return fmt.Errorf("invalid source: %w", err)
+			}
+			if err := srcFactory.ValidateSource((*cfg).Source); err != nil {
+				return fmt.Errorf("source validation failed: %w", err)
+			}
+
+			sinkFactory, err := reg.GetFactory((*cfg).Sink.Type)
+			if err != nil {
+				return fmt.Errorf("invalid sink: %w", err)
+			}
+			if err := sinkFactory.ValidateSink((*cfg).Sink); err != nil {
+				return fmt.Errorf("sink validation failed: %w", err)
+			}
+
+			fmt.Println("Configuration validated successfully ✅")
+			return nil
+		},
 	}
 }
 
-func (e *Executor) runPipeline(ctx context.Context, cfg *config.Config) error {
-	e.log.Info("Starting pipeline",
-		zap.String("source_type", cfg.Source.Type),
-		zap.String("sink_type", cfg.Sink.Type),
-		zap.Int("workers", cfg.Pipeline.Workers),
-	)
-
-	source, err := connectors.NewSource(cfg.Source)
-	if err != nil {
-		return fmt.Errorf("failed to create source: %w", err)
+func createExplainCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "explain [connector_type]",
+		Args:  cobra.ExactArgs(1),
+		Short: "Explain connector configuration options",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			parts := strings.Split(args[0], ".")
+			if len(parts) != 2 {
+				return fmt.Errorf("expected format <type>.<source|sink>")
+			}
+			factory, err := connectors.GetRegistry().GetFactory(parts[0])
+			if err != nil {
+				return err
+			}
+			var schema map[string]interface{}
+			if parts[1] == "source" {
+				schema = factory.SourceSchema()
+			} else {
+				schema = factory.SinkSchema()
+			}
+			out, _ := yaml.Marshal(schema)
+			fmt.Print(string(out))
+			return nil
+		},
 	}
-	defer func() {
-		_ = source.Close()
-	}()
-
-	sink, err := connectors.NewSink(cfg.Sink)
-	if err != nil {
-		return fmt.Errorf("failed to create sink: %w", err)
-	}
-	defer func() {
-		_ = sink.Close()
-	}()
-
-	p := pipeline.New(source, sink, cfg.Pipeline, cfg.Resume, e.log)
-	return p.Run(ctx)
 }
 
-func (e *Executor) dumpConfig(cfg *config.Config) error {
-	yaml, err := cfg.ToYAML()
-	if err != nil {
-		return err
+func createInitCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "init",
+		Short: "Interactive configuration wizard",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return RunInteractiveInit(context.Background())
+		},
 	}
-	fmt.Print(yaml)
-	return nil
 }
 
-func (e *Executor) generateConfig() error {
-	cfg := config.Default()
-	yaml, err := cfg.ToYAML()
-	if err != nil {
-		return err
+func createDumpConfigCmd(cfg **config.Config) *cobra.Command {
+	return &cobra.Command{
+		Use:   "dump-config",
+		Short: "Dump effective configuration",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out, err := (*cfg).ToYAML()
+			if err != nil {
+				return err
+			}
+			fmt.Println(out)
+			return nil
+		},
 	}
-	fmt.Print(yaml)
-	return nil
 }
 
-func (e *Executor) showVersion() error {
-	fmt.Fprintln(os.Stdout, "elrun version", Version)
-	return nil
+func createGenerateConfigCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "generate-config",
+		Short: "Generate default config template",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg := config.Default()
+			out, _ := cfg.ToYAML()
+			fmt.Println(out)
+			return nil
+		},
+	}
+}
+
+func createVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Show version",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fmt.Println("elrun", Version)
+			return nil
+		},
+	}
 }
